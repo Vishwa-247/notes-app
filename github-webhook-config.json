@@ -1,0 +1,9 @@
+{
+  "jenkins_webhook_url": "http://your-jenkins-server:8080/github-webhook/",
+  "events": [
+    "push",
+    "pull_request"
+  ],
+  "content_type": "json",
+  "secret": "your-webhook-secret-here"
+}

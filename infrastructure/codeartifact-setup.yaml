@@ -1,0 +1,186 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS CodeArtifact setup for Notes App package management'
+
+Parameters:
+  DomainName:
+    Type: String
+    Default: 'notes-app-domain'
+    Description: 'Name for the CodeArtifact domain'
+  
+  RepositoryName:
+    Type: String
+    Default: 'notes-app-packages'
+    Description: 'Name for the CodeArtifact repository'
+
+  ExternalRepositoryName:
+    Type: String
+    Default: 'npm-public'
+    Description: 'External repository for public packages'
+
+Resources:
+  # CodeArtifact Domain
+  CodeArtifactDomain:
+    Type: AWS::CodeArtifact::Domain
+    Properties:
+      DomainName: !Ref DomainName
+      EncryptionConfiguration:
+        EncryptionKey: alias/aws/codeartifact
+
+  # External Repository (npm public)
+  ExternalRepository:
+    Type: AWS::CodeArtifact::Repository
+    Properties:
+      DomainName: !Ref CodeArtifactDomain
+      RepositoryName: !Ref ExternalRepositoryName
+      ExternalConnections:
+        - public:npmjs
+
+  # Main Repository
+  MainRepository:
+    Type: AWS::CodeArtifact::Repository
+    Properties:
+      DomainName: !Ref CodeArtifactDomain
+      RepositoryName: !Ref RepositoryName
+      Description: 'Private repository for Notes App packages'
+      Upstreams:
+        - !Ref ExternalRepositoryName
+    DependsOn: ExternalRepository
+
+  # Python Repository for backend packages
+  PythonRepository:
+    Type: AWS::CodeArtifact::Repository
+    Properties:
+      DomainName: !Ref CodeArtifactDomain
+      RepositoryName: 'python-packages'
+      Description: 'Python packages for backend Lambda functions'
+      ExternalConnections:
+        - public:pypi
+
+  # IAM Role for CodeBuild to access CodeArtifact
+  CodeArtifactAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${DomainName}-access-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: 
+                - codebuild.amazonaws.com
+                - lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CodeArtifactReadPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - codeartifact:GetAuthorizationToken
+                  - codeartifact:GetRepositoryEndpoint
+                  - codeartifact:ReadFromRepository
+                  - codeartifact:ListPackages
+                  - codeartifact:ListPackageVersions
+                  - codeartifact:GetPackageVersionReadme
+                  - codeartifact:GetRepositoryPermissionsPolicy
+                  - codeartifact:DescribePackageVersion
+                  - codeartifact:DescribeRepository
+                  - codeartifact:DescribeDomain
+                Resource: 
+                  - !Sub "${CodeArtifactDomain.Arn}"
+                  - !Sub "${MainRepository.Arn}"
+                  - !Sub "${ExternalRepository.Arn}"
+                  - !Sub "${PythonRepository.Arn}"
+                  - !Sub "${CodeArtifactDomain.Arn}/*"
+              - Effect: Allow
+                Action:
+                  - sts:GetServiceBearerToken
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    sts:AWSServiceName: codeartifact.amazonaws.com
+
+  # IAM Policy for publishing packages (for CI/CD)
+  CodeArtifactPublishPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${DomainName}-publish-policy"
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - codeartifact:GetAuthorizationToken
+              - codeartifact:GetRepositoryEndpoint
+              - codeartifact:ReadFromRepository
+              - codeartifact:PublishPackageVersion
+              - codeartifact:PutPackageMetadata
+              - codeartifact:TagResource
+            Resource: 
+              - !Sub "${CodeArtifactDomain.Arn}"
+              - !Sub "${MainRepository.Arn}"
+              - !Sub "${PythonRepository.Arn}"
+              - !Sub "${CodeArtifactDomain.Arn}/*"
+          - Effect: Allow
+            Action:
+              - sts:GetServiceBearerToken
+            Resource: "*"
+            Condition:
+              StringEquals:
+                sts:AWSServiceName: codeartifact.amazonaws.com
+
+Outputs:
+  DomainName:
+    Description: 'CodeArtifact Domain Name'
+    Value: !Ref CodeArtifactDomain
+    Export:
+      Name: !Sub "${AWS::StackName}-DomainName"
+
+  DomainArn:
+    Description: 'CodeArtifact Domain ARN'
+    Value: !GetAtt CodeArtifactDomain.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-DomainArn"
+
+  MainRepositoryName:
+    Description: 'Main CodeArtifact Repository Name'
+    Value: !Ref MainRepository
+    Export:
+      Name: !Sub "${AWS::StackName}-MainRepoName"
+
+  MainRepositoryArn:
+    Description: 'Main CodeArtifact Repository ARN'
+    Value: !GetAtt MainRepository.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-MainRepoArn"
+
+  PythonRepositoryName:
+    Description: 'Python CodeArtifact Repository Name'
+    Value: !Ref PythonRepository
+    Export:
+      Name: !Sub "${AWS::StackName}-PythonRepoName"
+
+  PythonRepositoryArn:
+    Description: 'Python CodeArtifact Repository ARN'
+    Value: !GetAtt PythonRepository.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-PythonRepoArn"
+
+  CodeArtifactAccessRoleArn:
+    Description: 'IAM Role ARN for CodeArtifact access'
+    Value: !GetAtt CodeArtifactAccessRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-AccessRoleArn"
+
+  NpmRegistryUrl:
+    Description: 'npm registry URL for CodeArtifact'
+    Value: !Sub "https://${CodeArtifactDomain}-${AWS::AccountId}.d.codeartifact.${AWS::Region}.amazonaws.com/npm/${MainRepository}/"
+    Export:
+      Name: !Sub "${AWS::StackName}-NpmRegistryUrl"
+
+  PipIndexUrl:
+    Description: 'pip index URL for CodeArtifact'
+    Value: !Sub "https://${CodeArtifactDomain}-${AWS::AccountId}.d.codeartifact.${AWS::Region}.amazonaws.com/pypi/${PythonRepository}/simple/"
+    Export:
+      Name: !Sub "${AWS::StackName}-PipIndexUrl"

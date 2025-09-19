@@ -1,0 +1,14 @@
+version: 0.0
+Resources:
+  - TargetService:
+      Type: AWS::Serverless::Function
+      Properties:
+        Name: !Ref NotesFunction
+        Alias: !Ref NotesFunctionAlias
+        CurrentVersion: !Ref NotesFunctionVersion
+        TargetVersion: !Ref NotesFunctionNewVersion
+Hooks:
+  BeforeAllowTraffic:
+    - BeforeAllowTrafficHook
+  AfterAllowTraffic:
+    - AfterAllowTrafficHook

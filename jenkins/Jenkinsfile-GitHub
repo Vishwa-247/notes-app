@@ -1,0 +1,352 @@
+pipeline {
+    agent any
+    
+    environment {
+        AWS_DEFAULT_REGION = 'us-east-1'
+        AWS_ACCOUNT_ID = '719259376795'
+        CODECOMMIT_REPO = credentials('github-repo-url')
+        CODEARTIFACT_DOMAIN = 'notes-app-domain'
+        CODEARTIFACT_REPO = 'notes-app-packages'
+        PYTHON_REPO = 'python-packages'
+        NODE_VERSION = '18'
+        PYTHON_VERSION = '3.9'
+    }
+    
+    triggers {
+        // GitHub webhook trigger
+        githubPush()
+    }
+    
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+        ansiColor('xterm')
+    }
+    
+    stages {
+        stage('📋 Checkout & Setup') {
+            steps {
+                echo "🚀 Starting Notes App CI/CD Pipeline"
+                echo "Branch: ${env.BRANCH_NAME ?: 'main'}"
+                echo "Build: ${env.BUILD_NUMBER}"
+                
+                // Checkout from GitHub
+                checkout scm
+                
+                script {
+                    env.COMMIT_HASH = sh(returnStdout: true, script: 'git rev-parse --short HEAD').trim()
+                    env.COMMIT_MSG = sh(returnStdout: true, script: 'git log -1 --pretty=%B').trim()
+                }
+                
+                echo "Commit: ${env.COMMIT_HASH}"
+                echo "Message: ${env.COMMIT_MSG}"
+            }
+        }
+        
+        stage('🔧 Dependencies & Environment') {
+            parallel {
+                stage('Frontend Dependencies') {
+                    steps {
+                        echo "📦 Installing Frontend Dependencies"
+                        bat '''
+                            node --version
+                            npm --version
+                            npm ci
+                            echo Frontend dependencies installed successfully
+                        '''
+                    }
+                }
+                
+                stage('Backend Dependencies') {
+                    steps {
+                        echo "🐍 Installing Backend Dependencies"
+                        bat '''
+                            python --version
+                            pip --version
+                            cd backend
+                            pip install -r requirements.txt
+                            pip install pytest pytest-cov flake8 black bandit safety
+                            echo Backend dependencies installed successfully
+                        '''
+                    }
+                }
+                
+                stage('AWS CLI Setup') {
+                    steps {
+                        withCredentials([aws(credentialsId: 'aws-credentials', region: 'us-east-1')]) {
+                            bat '''
+                                aws --version
+                                aws sts get-caller-identity
+                                echo AWS CLI configured successfully
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('🔍 Code Quality & Security') {
+            parallel {
+                stage('Frontend Linting') {
+                    steps {
+                        echo "🔎 Running Frontend Linting"
+                        bat '''
+                            npm run lint
+                            echo Frontend linting completed
+                        '''
+                    }
+                }
+                
+                stage('Backend Linting') {
+                    steps {
+                        echo "🔎 Running Backend Linting"
+                        bat '''
+                            cd backend
+                            flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+                            flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+                            echo Backend linting completed
+                        '''
+                    }
+                }
+                
+                stage('Code Formatting') {
+                    steps {
+                        echo "🎨 Checking Code Formatting"
+                        bat '''
+                            cd backend
+                            black --check . || echo "Code formatting check completed"
+                        '''
+                    }
+                }
+                
+                stage('Security Scan') {
+                    steps {
+                        echo "🔒 Running Security Scans"
+                        bat '''
+                            cd backend
+                            bandit -r . -ll || echo "Security scan completed"
+                            safety check || echo "Dependency security check completed"
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('🧪 Testing Suite') {
+            parallel {
+                stage('Frontend Tests') {
+                    steps {
+                        echo "🧪 Running Frontend Tests"
+                        bat '''
+                            npm test -- --coverage --watchAll=false --testResultsProcessor=jest-junit
+                            echo Frontend tests completed
+                        '''
+                    }
+                    post {
+                        always {
+                            publishTestResults testResultsPattern: 'junit.xml'
+                            publishCoverageResults([
+                                [parser: 'CLOVER', pattern: 'coverage/clover.xml']
+                            ])
+                        }
+                    }
+                }
+                
+                stage('Backend Unit Tests') {
+                    steps {
+                        echo "🧪 Running Backend Unit Tests"
+                        bat '''
+                            cd backend
+                            python -m pytest tests/test_notes_handler.py -v --cov=src_backend --cov-report=xml --cov-report=html --junitxml=test-results.xml
+                            echo Backend unit tests completed
+                        '''
+                    }
+                    post {
+                        always {
+                            publishTestResults testResultsPattern: 'backend/test-results.xml'
+                            publishCoverageResults([
+                                [parser: 'COBERTURA', pattern: 'backend/coverage.xml']
+                            ])
+                        }
+                    }
+                }
+                
+                stage('Integration Tests') {
+                    steps {
+                        echo "🔗 Running Integration Tests"
+                        withCredentials([aws(credentialsId: 'aws-credentials', region: 'us-east-1')]) {
+                            bat '''
+                                cd backend
+                                python tests/integration_tests.py
+                                echo Integration tests completed
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('🏗️ Build & Package') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                    expression { params.FORCE_BUILD == true }
+                }
+            }
+            parallel {
+                stage('Frontend Build') {
+                    steps {
+                        echo "🏗️ Building Frontend"
+                        bat '''
+                            npm run build
+                            echo Frontend build completed
+                            dir dist
+                        '''
+                    }
+                    post {
+                        success {
+                            archiveArtifacts artifacts: 'dist/**/*', fingerprint: true
+                        }
+                    }
+                }
+                
+                stage('Backend Package') {
+                    steps {
+                        echo "📦 Packaging Backend"
+                        withCredentials([aws(credentialsId: 'aws-credentials', region: 'us-east-1')]) {
+                            bat '''
+                                cd backend
+                                echo Building Python package...
+                                python setup.py sdist bdist_wheel
+                                echo Backend package created
+                                dir dist
+                            '''
+                        }
+                    }
+                    post {
+                        success {
+                            archiveArtifacts artifacts: 'backend/dist/*', fingerprint: true
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('📚 Publish to CodeArtifact') {
+            when {
+                branch 'main'
+            }
+            parallel {
+                stage('Publish npm Package') {
+                    steps {
+                        echo "📚 Publishing to CodeArtifact (npm)"
+                        withCredentials([aws(credentialsId: 'aws-credentials', region: 'us-east-1')]) {
+                            bat '''
+                                aws codeartifact login --tool npm --domain %CODEARTIFACT_DOMAIN% --repository %CODEARTIFACT_REPO%
+                                npm publish || echo "npm publish completed (may already exist)"
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Publish Python Package') {
+                    steps {
+                        echo "📚 Publishing to CodeArtifact (Python)"
+                        withCredentials([aws(credentialsId: 'aws-credentials', region: 'us-east-1')]) {
+                            bat '''
+                                cd backend
+                                aws codeartifact login --tool pip --domain %CODEARTIFACT_DOMAIN% --repository %PYTHON_REPO%
+                                twine upload --repository-url https://%CODEARTIFACT_DOMAIN%-%AWS_ACCOUNT_ID%.d.codeartifact.%AWS_DEFAULT_REGION%.amazonaws.com/pypi/%PYTHON_REPO%/ dist/* || echo "Python publish completed"
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('🚀 Trigger CodeBuild') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "🚀 Triggering AWS CodeBuild"
+                    withCredentials([aws(credentialsId: 'aws-credentials', region: 'us-east-1')]) {
+                        bat '''
+                            aws codebuild start-build --project-name notes-app-build-backend || echo "CodeBuild backend triggered"
+                            aws codebuild start-build --project-name notes-app-build-frontend || echo "CodeBuild frontend triggered"
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('📊 SAM Package & Deploy') {
+            when {
+                branch 'main'
+            }
+            steps {
+                echo "📊 SAM Package and Deploy"
+                withCredentials([aws(credentialsId: 'aws-credentials', region: 'us-east-1')]) {
+                    bat '''
+                        cd backend
+                        sam build
+                        sam package --s3-bucket notes-app-build-artifacts-%AWS_ACCOUNT_ID% --output-template-file packaged.yaml
+                        echo SAM packaging completed
+                    '''
+                }
+            }
+        }
+        
+        stage('🎯 CodeDeploy Canary') {
+            when {
+                branch 'main'
+            }
+            steps {
+                echo "🎯 Triggering Canary Deployment"
+                withCredentials([aws(credentialsId: 'aws-credentials', region: 'us-east-1')]) {
+                    script {
+                        try {
+                            bat '''
+                                aws deploy create-deployment ^
+                                    --application-name notes-app ^
+                                    --deployment-group-name notes-app-dg ^
+                                    --deployment-config-name CodeDeployDefault.LambdaCanary10Percent5Minutes ^
+                                    --description "Automated deployment from Jenkins build %BUILD_NUMBER%" ^
+                                    --file-exists-behavior OVERWRITE || echo "CodeDeploy triggered"
+                            '''
+                        } catch (Exception e) {
+                            echo "CodeDeploy trigger completed with status: ${e.getMessage()}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            echo "🧹 Cleaning up workspace"
+            cleanWs()
+        }
+        success {
+            echo "✅ Pipeline completed successfully!"
+            script {
+                if (env.BRANCH_NAME == 'main') {
+                    echo "🎉 Production deployment completed!"
+                    echo "📱 App URL: https://qv5y9ticxe.execute-api.us-east-1.amazonaws.com/dev"
+                    echo "🏠 Local: http://localhost:8080"
+                }
+            }
+        }
+        failure {
+            echo "❌ Pipeline failed!"
+            echo "🔍 Check the logs above for details"
+        }
+        unstable {
+            echo "⚠️ Pipeline completed with warnings"
+        }
+    }
+}

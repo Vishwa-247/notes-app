@@ -1,0 +1,7 @@
+{
+    "httpMethod": "GET",
+    "resource": "/api/notes",
+    "path": "/api/notes",
+    "pathParameters": null,
+    "body": null
+}

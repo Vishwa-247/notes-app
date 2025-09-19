@@ -1,0 +1,55 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.11
+    commands:
+      - echo "Installing dependencies..."
+      - pip install --upgrade pip
+      - pip install aws-sam-cli
+      - pip install pytest pytest-cov moto flake8 black
+
+  pre_build:
+    commands:
+      - echo "Logging in to CodeArtifact..."
+      - aws codeartifact login --tool pip --domain $CODEARTIFACT_DOMAIN --repository $CODEARTIFACT_REPOSITORY
+      - echo "Installing project dependencies..."
+      - pip install -r requirements.txt
+      - echo "Running code quality checks..."
+      - flake8 src_backend/ --count --select=E9,F63,F7,F82 --show-source --statistics
+      - flake8 src_backend/ --count --max-complexity=10 --max-line-length=127 --statistics || true
+
+  build:
+    commands:
+      - echo "Running unit tests..."
+      - python -m pytest tests/ -v --cov=src_backend --cov-report=xml --cov-report=html --cov-fail-under=70
+      - echo "Building SAM application..."
+      - sam build --use-container
+      - echo "Packaging SAM application..."
+      - sam package --s3-bucket $SAM_ARTIFACTS_BUCKET --output-template-file packaged.yaml
+      - echo "Creating wheel package..."
+      - python setup.py bdist_wheel
+      - echo "Publishing to CodeArtifact..."
+      - pip install twine
+      - twine upload --repository-url https://$CODEARTIFACT_DOMAIN-$AWS_ACCOUNT_ID.d.codeartifact.$AWS_DEFAULT_REGION.amazonaws.com/pypi/$CODEARTIFACT_REPOSITORY/ dist/*.whl --username aws --password $(aws codeartifact get-authorization-token --domain $CODEARTIFACT_DOMAIN --query authorizationToken --output text)
+
+  post_build:
+    commands:
+      - echo "Build completed successfully"
+      - echo "Artifacts created:"
+      - ls -la packaged.yaml
+      - ls -la dist/
+
+artifacts:
+  files:
+    - 'packaged.yaml'
+    - 'dist/*'
+  name: backend-artifacts-$(date +%Y-%m-%d-%H-%M-%S)
+
+reports:
+  test-reports:
+    files:
+      - 'coverage.xml'
+    base-directory: '.'
+    file-format: 'JUNITXML'

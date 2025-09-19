@@ -1,0 +1,459 @@
+pipeline {
+    agent any
+    
+    environment {
+        AWS_DEFAULT_REGION = 'us-east-1'
+        AWS_ACCOUNT_ID = credentials('aws-account-id')
+        CODECOMMIT_REPO = 'notes-app-repo'
+        CODEARTIFACT_DOMAIN = 'notes-app-domain'
+        CODEARTIFACT_REPO = 'notes-app-packages'
+        PYTHON_REPO = 'python-packages'
+        NODE_VERSION = '18'
+        PYTHON_VERSION = '3.9'
+    }
+    
+    tools {
+        nodejs "${NODE_VERSION}"
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "🚀 Starting Jenkins CI/CD Pipeline for Notes App"
+                    echo "Repository: ${CODECOMMIT_REPO}"
+                    echo "Branch: ${env.BRANCH_NAME ?: 'main'}"
+                }
+                
+                // Checkout code from CodeCommit
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: '*/main']],
+                    userRemoteConfigs: [[
+                        url: "https://git-codecommit.${AWS_DEFAULT_REGION}.amazonaws.com/v1/repos/${CODECOMMIT_REPO}",
+                        credentialsId: 'codecommit-credentials'
+                    ]]
+                ])
+            }
+        }
+        
+        stage('Setup Environment') {
+            parallel {
+                stage('Setup Python') {
+                    steps {
+                        script {
+                            echo "🐍 Setting up Python environment"
+                            sh '''
+                                python3 --version
+                                pip3 --version
+                                pip3 install --upgrade pip
+                                pip3 install virtualenv
+                                python3 -m venv venv
+                                source venv/bin/activate
+                                pip install boto3 pytest pytest-cov moto flake8
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Setup Node.js') {
+                    steps {
+                        script {
+                            echo "⚡ Setting up Node.js environment"
+                            sh '''
+                                node --version
+                                npm --version
+                                npm install -g npm@latest
+                            '''
+                        }
+                    }
+                }
+                
+                stage('AWS CLI Setup') {
+                    steps {
+                        script {
+                            echo "☁️ Setting up AWS CLI"
+                            sh '''
+                                aws --version
+                                aws sts get-caller-identity
+                                aws configure list
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Install Dependencies') {
+            parallel {
+                stage('Backend Dependencies') {
+                    steps {
+                        script {
+                            echo "📦 Installing Python dependencies"
+                            sh '''
+                                source venv/bin/activate
+                                cd backend
+                                
+                                # Configure CodeArtifact for Python packages
+                                export CODEARTIFACT_AUTH_TOKEN=`aws codeartifact get-authorization-token --domain ${CODEARTIFACT_DOMAIN} --query authorizationToken --output text`
+                                pip config set global.index-url https://aws:${CODEARTIFACT_AUTH_TOKEN}@${CODEARTIFACT_DOMAIN}-${AWS_ACCOUNT_ID}.d.codeartifact.${AWS_DEFAULT_REGION}.amazonaws.com/pypi/${PYTHON_REPO}/simple/
+                                
+                                # Install requirements
+                                if [ -f requirements.txt ]; then
+                                    pip install -r requirements.txt
+                                else
+                                    echo "⚠️ No requirements.txt found, installing basic dependencies"
+                                    pip install boto3 aws-lambda-powertools
+                                fi
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Frontend Dependencies') {
+                    steps {
+                        script {
+                            echo "📦 Installing Node.js dependencies"
+                            sh '''
+                                # Configure CodeArtifact for npm packages
+                                export CODEARTIFACT_AUTH_TOKEN=`aws codeartifact get-authorization-token --domain ${CODEARTIFACT_DOMAIN} --query authorizationToken --output text`
+                                npm config set registry https://${CODEARTIFACT_DOMAIN}-${AWS_ACCOUNT_ID}.d.codeartifact.${AWS_DEFAULT_REGION}.amazonaws.com/npm/${CODEARTIFACT_REPO}/
+                                npm config set //${CODEARTIFACT_DOMAIN}-${AWS_ACCOUNT_ID}.d.codeartifact.${AWS_DEFAULT_REGION}.amazonaws.com/npm/${CODEARTIFACT_REPO}/:_authToken=${CODEARTIFACT_AUTH_TOKEN}
+                                
+                                # Install dependencies
+                                npm ci --cache .npm --prefer-offline
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Code Quality & Security') {
+            parallel {
+                stage('Backend Linting') {
+                    steps {
+                        script {
+                            echo "🔍 Running Python linting"
+                            sh '''
+                                source venv/bin/activate
+                                cd backend
+                                
+                                # Run flake8 linting
+                                echo "Running flake8..."
+                                python -m flake8 src_backend/ --count --select=E9,F63,F7,F82 --show-source --statistics
+                                
+                                # Run more comprehensive linting
+                                echo "Running comprehensive linting..."
+                                python -m flake8 src_backend/ --count --max-complexity=10 --max-line-length=127 --statistics || true
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Frontend Linting') {
+                    steps {
+                        script {
+                            echo "🔍 Running TypeScript/JavaScript linting"
+                            sh '''
+                                echo "Running ESLint..."
+                                npm run lint || true
+                                
+                                echo "Running TypeScript checks..."
+                                npx tsc --noEmit || true
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Security Scan') {
+                    steps {
+                        script {
+                            echo "🔒 Running security scans"
+                            sh '''
+                                echo "Scanning npm packages for vulnerabilities..."
+                                npm audit --audit-level moderate || true
+                                
+                                echo "Scanning Python packages for vulnerabilities..."
+                                source venv/bin/activate
+                                pip install safety
+                                safety check || true
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Unit Tests') {
+            parallel {
+                stage('Backend Tests') {
+                    steps {
+                        script {
+                            echo "🧪 Running Python unit tests"
+                            sh '''
+                                source venv/bin/activate
+                                cd backend
+                                
+                                # Set test environment variables
+                                export DYNAMODB_TABLE=NotesTable-test
+                                export S3_BUCKET=notes-app-test-bucket
+                                export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION}
+                                
+                                # Run tests with coverage
+                                python -m pytest tests/ -v --cov=src_backend --cov-report=xml --cov-report=html --cov-fail-under=70
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            // Publish test results
+                            publishTestResults testResultsPattern: 'backend/coverage.xml'
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'backend/htmlcov',
+                                reportFiles: 'index.html',
+                                reportName: 'Python Coverage Report'
+                            ])
+                        }
+                    }
+                }
+                
+                stage('Frontend Tests') {
+                    steps {
+                        script {
+                            echo "🧪 Running React unit tests"
+                            sh '''
+                                # Run Jest tests with coverage
+                                npm run test -- --coverage --watchAll=false --ci
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            // Publish test results
+                            publishTestResults testResultsPattern: 'coverage/clover.xml'
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'coverage/lcov-report',
+                                reportFiles: 'index.html',
+                                reportName: 'React Coverage Report'
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Integration Tests') {
+            steps {
+                script {
+                    echo "🔗 Running integration tests"
+                    sh '''
+                        source venv/bin/activate
+                        
+                        # Run integration tests against staging environment
+                        python backend/tests/integration_tests.py
+                    '''
+                }
+            }
+        }
+        
+        stage('Build Artifacts') {
+            parallel {
+                stage('Backend Build') {
+                    steps {
+                        script {
+                            echo "🏗️ Building backend Lambda package"
+                            sh '''
+                                source venv/bin/activate
+                                cd backend
+                                
+                                # Install SAM CLI if not available
+                                pip install aws-sam-cli
+                                
+                                # Build SAM application
+                                sam build --template-file template-simple.yaml
+                                
+                                # Create deployment package
+                                mkdir -p dist
+                                cd .aws-sam/build/NotesHandler
+                                zip -r ../../../dist/lambda-function.zip . -x "*.pyc" "__pycache__/*"
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Frontend Build') {
+                    steps {
+                        script {
+                            echo "🏗️ Building React application"
+                            sh '''
+                                # Build production bundle
+                                npm run build
+                                
+                                # Create deployment package
+                                mkdir -p dist
+                                cd dist
+                                tar -czf frontend-build.tar.gz ../dist/*
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Package Validation') {
+            steps {
+                script {
+                    echo "✅ Validating build artifacts"
+                    sh '''
+                        echo "Checking backend package..."
+                        ls -la backend/dist/
+                        
+                        echo "Checking frontend package..."
+                        ls -la dist/
+                        
+                        echo "Validating SAM template..."
+                        cd backend
+                        sam validate --template-file template-simple.yaml
+                    '''
+                }
+            }
+        }
+        
+        stage('Publish to CodeArtifact') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "📤 Publishing packages to CodeArtifact"
+                    sh '''
+                        # Get CodeArtifact token
+                        export CODEARTIFACT_AUTH_TOKEN=`aws codeartifact get-authorization-token --domain ${CODEARTIFACT_DOMAIN} --query authorizationToken --output text`
+                        
+                        # Publish Python wheel if available
+                        source venv/bin/activate
+                        cd backend
+                        if [ -f setup.py ]; then
+                            python setup.py bdist_wheel
+                            pip install twine
+                            twine upload --repository-url https://${CODEARTIFACT_DOMAIN}-${AWS_ACCOUNT_ID}.d.codeartifact.${AWS_DEFAULT_REGION}.amazonaws.com/pypi/${PYTHON_REPO}/ dist/*.whl --username aws --password ${CODEARTIFACT_AUTH_TOKEN}
+                        fi
+                        
+                        # Publish npm package if available
+                        cd ../../
+                        if [ -f package.json ]; then
+                            npm publish --registry https://${CODEARTIFACT_DOMAIN}-${AWS_ACCOUNT_ID}.d.codeartifact.${AWS_DEFAULT_REGION}.amazonaws.com/npm/${CODEARTIFACT_REPO}/
+                        fi
+                    '''
+                }
+            }
+        }
+        
+        stage('Trigger CodeBuild') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "🚀 Triggering AWS CodeBuild"
+                    sh '''
+                        # Trigger CodeBuild project
+                        aws codebuild start-build --project-name notes-app-build-backend
+                        aws codebuild start-build --project-name notes-app-build-frontend
+                    '''
+                }
+            }
+        }
+        
+        stage('Quality Gate') {
+            steps {
+                script {
+                    echo "🎯 Quality Gate Validation"
+                    
+                    // Check test coverage
+                    def backendCoverage = sh(
+                        script: "cd backend && python -m coverage report --format=total 2>/dev/null || echo '0'",
+                        returnStdout: true
+                    ).trim() as Integer
+                    
+                    echo "Backend test coverage: ${backendCoverage}%"
+                    
+                    if (backendCoverage < 70) {
+                        error("Backend test coverage (${backendCoverage}%) is below threshold (70%)")
+                    }
+                    
+                    // Additional quality checks
+                    echo "✅ All quality gates passed!"
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            script {
+                echo "📊 Pipeline completed"
+                
+                // Clean up
+                sh '''
+                    echo "Cleaning up..."
+                    rm -rf venv
+                    rm -rf node_modules/.cache
+                    npm config delete registry
+                    pip config unset global.index-url
+                '''
+            }
+            
+            // Archive artifacts
+            archiveArtifacts artifacts: 'backend/dist/*.zip,dist/*.tar.gz', allowEmptyArchive: true
+            
+            // Publish test results
+            publishTestResults testResultsPattern: '**/coverage.xml,**/test-results.xml'
+        }
+        
+        success {
+            script {
+                echo "✅ Jenkins pipeline completed successfully!"
+                
+                // Send success notification
+                slackSend(
+                    channel: '#devops',
+                    color: 'good',
+                    message: "✅ Notes App Jenkins Pipeline PASSED for branch ${env.BRANCH_NAME}"
+                )
+            }
+        }
+        
+        failure {
+            script {
+                echo "❌ Jenkins pipeline failed!"
+                
+                // Send failure notification
+                slackSend(
+                    channel: '#devops',
+                    color: 'danger',
+                    message: "❌ Notes App Jenkins Pipeline FAILED for branch ${env.BRANCH_NAME}. Check: ${env.BUILD_URL}"
+                )
+            }
+        }
+        
+        unstable {
+            script {
+                echo "⚠️ Jenkins pipeline unstable!"
+                
+                slackSend(
+                    channel: '#devops',
+                    color: 'warning',
+                    message: "⚠️ Notes App Jenkins Pipeline UNSTABLE for branch ${env.BRANCH_NAME}"
+                )
+            }
+        }
+    }
+}

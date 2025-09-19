@@ -1,0 +1,167 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS CodeCommit repository setup for Notes App CI/CD'
+
+Parameters:
+  RepositoryName:
+    Type: String
+    Default: 'notes-app-repo'
+    Description: 'Name for the CodeCommit repository'
+  
+  RepositoryDescription:
+    Type: String
+    Default: '3-Tier Notes Application with React Frontend and AWS Lambda Backend'
+    Description: 'Description for the CodeCommit repository'
+
+Resources:
+  # CodeCommit Repository
+  NotesAppRepository:
+    Type: AWS::CodeCommit::Repository
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      RepositoryDescription: !Ref RepositoryDescription
+      Code:
+        BranchName: main
+        S3:
+          Bucket: !Ref CodeCommitSourceBucket
+          Key: source-code.zip
+      Triggers:
+        - Name: NotesAppTrigger
+          Events:
+            - all
+          DestinationArn: !GetAtt CodeCommitEventRule.Arn
+
+  # S3 Bucket for initial source code
+  CodeCommitSourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${RepositoryName}-source-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # EventBridge Rule for CodeCommit triggers
+  CodeCommitEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: "Trigger pipeline on CodeCommit changes"
+      EventPattern:
+        source:
+          - "aws.codecommit"
+        detail-type:
+          - "CodeCommit Repository State Change"
+        detail:
+          event:
+            - "referenceCreated"
+            - "referenceUpdated"
+          referenceName:
+            - "main"
+      State: ENABLED
+      Targets:
+        - Arn: !Sub "arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:pipeline/notes-app-pipeline"
+          Id: "CodePipelineTarget"
+          RoleArn: !GetAtt EventBridgeRole.Arn
+
+  # IAM Role for EventBridge
+  EventBridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EventBridgeExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - codepipeline:StartPipelineExecution
+                Resource: !Sub "arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:pipeline/notes-app-pipeline"
+
+  # IAM User for Git operations
+  CodeCommitUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${RepositoryName}-git-user"
+      Policies:
+        - PolicyName: CodeCommitAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - codecommit:GitPull
+                  - codecommit:GitPush
+                  - codecommit:ListBranches
+                  - codecommit:ListRepositories
+                  - codecommit:GetBranch
+                  - codecommit:GetCommit
+                  - codecommit:GetRepository
+                  - codecommit:BatchGetRepositories
+                  - codecommit:CreateBranch
+                  - codecommit:DeleteBranch
+                  - codecommit:GetDifferences
+                  - codecommit:GetMergeConflicts
+                  - codecommit:GetMergeOptions
+                  - codecommit:GetObjectIdentifier
+                  - codecommit:GetReferences
+                  - codecommit:GetTree
+                  - codecommit:MergeBranchesByFastForward
+                  - codecommit:MergeBranchesBySquash
+                  - codecommit:MergeBranchesByThreeWay
+                  - codecommit:PutFile
+                  - codecommit:PostCommentForComparedCommit
+                  - codecommit:PostCommentForPullRequest
+                  - codecommit:PostCommentReply
+                Resource: !GetAtt NotesAppRepository.Arn
+
+  # Git Credentials for the user
+  CodeCommitGitCredentials:
+    Type: AWS::IAM::ServiceSpecificCredential
+    Properties:
+      UserName: !Ref CodeCommitUser
+      ServiceName: codecommit.amazonaws.com
+
+Outputs:
+  RepositoryCloneUrlHttp:
+    Description: 'HTTP clone URL for the repository'
+    Value: !GetAtt NotesAppRepository.CloneUrlHttp
+    Export:
+      Name: !Sub "${AWS::StackName}-RepoCloneUrlHttp"
+
+  RepositoryCloneUrlSsh:
+    Description: 'SSH clone URL for the repository'
+    Value: !GetAtt NotesAppRepository.CloneUrlSsh
+    Export:
+      Name: !Sub "${AWS::StackName}-RepoCloneUrlSsh"
+
+  RepositoryArn:
+    Description: 'ARN of the CodeCommit repository'
+    Value: !GetAtt NotesAppRepository.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-RepoArn"
+
+  RepositoryName:
+    Description: 'Name of the CodeCommit repository'
+    Value: !Ref NotesAppRepository
+    Export:
+      Name: !Sub "${AWS::StackName}-RepoName"
+
+  GitUserName:
+    Description: 'IAM User for Git operations'
+    Value: !Ref CodeCommitUser
+    Export:
+      Name: !Sub "${AWS::StackName}-GitUser"
+
+  SourceBucket:
+    Description: 'S3 bucket for source code'
+    Value: !Ref CodeCommitSourceBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-SourceBucket"

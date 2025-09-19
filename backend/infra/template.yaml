@@ -1,0 +1,107 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless Notes App (Group2) - API at /api/notes
+
+Resources:
+
+  NotesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: NotesTable
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+
+  AttachmentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+
+  NotesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: NotesFunction
+      CodeUri: ../src_backend/
+      Handler: notes_handler.lambda_handler
+      Runtime: python3.11
+      AutoPublishAlias: live
+      Environment:
+        Variables:
+          NOTES_TABLE: !Ref NotesTable
+          ATTACHMENTS_BUCKET: !Ref AttachmentsBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+                - dynamodb:Scan
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: "*"
+      Events:
+        NotesRoot:
+          Type: Api
+          Properties:
+            Path: /api/notes
+            Method: any
+        NotesId:
+          Type: Api
+          Properties:
+            Path: /api/notes/{id}
+            Method: any
+        NotesPresign:
+          Type: Api
+          Properties:
+            Path: /api/notes/{id}/presign
+            Method: POST
+
+    DeploymentPreference:
+      Type: Canary10Percent5Minutes
+      Alarms:
+        - !Ref LambdaErrorAlarm
+        - !Ref LambdaLatencyP95
+
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "Lambda errors >= 1"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref NotesFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+  LambdaLatencyP95:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "Lambda p95 duration >= 2000ms"
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref NotesFunction
+      Statistic: p95
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 2000
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+Outputs:
+  ApiUrl:
+    Description: "API endpoint for notes (base)"
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/api/notes"

@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Notes Maker Backend - Simple Version
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues:
+    - dev
+    - staging
+    - prod
+    Description: Deployment stage
+Globals:
+  Function:
+    Timeout: 15
+    Runtime: python3.11
+    Handler: notes_handler.lambda_handler
+    MemorySize: 256
+    Environment:
+      Variables:
+        STAGE:
+          Ref: Stage
+        NOTES_TABLE:
+          Ref: NotesTable
+        ATTACHMENTS_BUCKET:
+          Ref: NotesBucket
+    Tracing: Active
+Resources:
+  NotesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName:
+        Fn::Sub: notes-maker-${AWS::AccountId}-${AWS::Region}-${Stage}
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+    Metadata:
+      SamResourceId: NotesBucket
+  NotesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName:
+        Fn::Sub: Notes-${Stage}
+      AttributeDefinitions:
+      - AttributeName: id
+        AttributeType: S
+      KeySchema:
+      - AttributeName: id
+        KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+    Metadata:
+      SamResourceId: NotesTable
+  NotesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: ${Stage}-notes-handler
+      CodeUri: s3://notes-app-sam-artifacts-719259376795-us-east-1/18e527977a471741fd28f64e46a64fbc
+      Policies:
+      - S3CrudPolicy:
+          BucketName:
+            Ref: NotesBucket
+      - DynamoDBCrudPolicy:
+          TableName:
+            Ref: NotesTable
+      - Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Action:
+          - xray:PutTraceSegments
+          - xray:PutTelemetryRecords
+          Resource: '*'
+      Events:
+        NotesApi:
+          Type: Api
+          Properties:
+            Path: /api/notes
+            Method: ANY
+        NotesApiProxy:
+          Type: Api
+          Properties:
+            Path: /api/notes/{proxy+}
+            Method: ANY
+    Metadata:
+      SamResourceId: NotesFunction
+  Alarm5xx:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: ${AWS::StackName}-5xx-errors
+      AlarmDescription: 5XX errors for Notes API
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+      - Name: ApiName
+        Value:
+          Fn::Sub: ${AWS::StackName}
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+    Metadata:
+      SamResourceId: Alarm5xx
+  AlarmP95Latency:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: ${AWS::StackName}-p95-latency
+      AlarmDescription: P95 latency for Notes API
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+      - Name: ApiName
+        Value:
+          Fn::Sub: ${AWS::StackName}
+      ExtendedStatistic: p95
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 2000
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+    Metadata:
+      SamResourceId: AlarmP95Latency
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value:
+      Fn::Sub: https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}/
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-ApiUrl
+  NotesTableName:
+    Description: DynamoDB table name
+    Value:
+      Ref: NotesTable
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-NotesTableName
+  NotesBucketName:
+    Description: S3 bucket name for attachments
+    Value:
+      Ref: NotesBucket
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-NotesBucketName
+  LambdaFunctionName:
+    Description: Lambda function name
+    Value:
+      Ref: NotesFunction
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-LambdaFunctionName

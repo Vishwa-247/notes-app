@@ -1,0 +1,289 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS CodeDeploy setup for Notes App canary deployments'
+
+Parameters:
+  ApplicationName:
+    Type: String
+    Default: 'notes-app'
+    Description: 'Name for the CodeDeploy application'
+  
+  LambdaFunctionName:
+    Type: String
+    Default: 'NotesHandler'
+    Description: 'Name of the Lambda function to deploy'
+
+  DeploymentConfigName:
+    Type: String
+    Default: 'CodeDeployDefault.Lambda10PercentEvery5Minutes'
+    AllowedValues:
+      - 'CodeDeployDefault.LambdaCanary10Percent30Minutes'
+      - 'CodeDeployDefault.LambdaCanary10Percent15Minutes'
+      - 'CodeDeployDefault.LambdaCanary10Percent10Minutes'
+      - 'CodeDeployDefault.LambdaCanary10Percent5Minutes'
+      - 'CodeDeployDefault.Lambda10PercentEvery5Minutes'
+      - 'CodeDeployDefault.Lambda10PercentEvery10Minutes'
+      - 'CodeDeployDefault.LambdaLinear10PercentEvery1Minute'
+      - 'CodeDeployDefault.LambdaLinear10PercentEvery2Minutes'
+      - 'CodeDeployDefault.LambdaLinear10PercentEvery3Minutes'
+      - 'CodeDeployDefault.LambdaLinear10PercentEvery10Minutes'
+      - 'CodeDeployDefault.LambdaAllAtOnce'
+    Description: 'Deployment configuration for canary releases'
+
+Resources:
+  # CodeDeploy Service Role
+  CodeDeployServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ApplicationName}-codedeploy-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codedeploy.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSCodeDeployRoleForLambda
+      Policies:
+        - PolicyName: CodeDeployLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                  - lambda:GetFunction
+                  - lambda:GetFunctionConfiguration
+                  - lambda:UpdateFunctionCode
+                  - lambda:UpdateFunctionConfiguration
+                  - lambda:CreateAlias
+                  - lambda:UpdateAlias
+                  - lambda:GetAlias
+                  - lambda:ListAliases
+                  - lambda:PublishVersion
+                  - lambda:GetProvisionedConcurrencyConfig
+                  - lambda:PutProvisionedConcurrencyConfig
+                  - lambda:DeleteProvisionedConcurrencyConfig
+                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${LambdaFunctionName}*"
+              
+              - Effect: Allow
+                Action:
+                  - cloudwatch:DescribeAlarms
+                  - cloudwatch:PutMetricAlarm
+                  - cloudwatch:DeleteAlarms
+                Resource: "*"
+              
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref DeploymentNotificationTopic
+
+  # SNS Topic for deployment notifications
+  DeploymentNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ApplicationName}-deployment-notifications"
+      DisplayName: 'Notes App Deployment Notifications'
+
+  # CloudWatch Alarms for canary deployment monitoring
+  LambdaErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ApplicationName}-lambda-error-rate"
+      AlarmDescription: 'Monitor Lambda function error rate during deployment'
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LambdaFunctionName
+      AlarmActions:
+        - !Ref DeploymentNotificationTopic
+      TreatMissingData: notBreaching
+
+  LambdaDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ApplicationName}-lambda-duration"
+      AlarmDescription: 'Monitor Lambda function duration during deployment'
+      MetricName: Duration
+      Namespace: AWS/Lambda
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 10000  # 10 seconds
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LambdaFunctionName
+      AlarmActions:
+        - !Ref DeploymentNotificationTopic
+      TreatMissingData: notBreaching
+
+  LambdaThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ApplicationName}-lambda-throttles"
+      AlarmDescription: 'Monitor Lambda function throttles during deployment'
+      MetricName: Throttles
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LambdaFunctionName
+      AlarmActions:
+        - !Ref DeploymentNotificationTopic
+      TreatMissingData: notBreaching
+
+  # API Gateway 4XX Error Alarm
+  ApiGateway4XXAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ApplicationName}-api-4xx-errors"
+      AlarmDescription: 'Monitor API Gateway 4XX errors during deployment'
+      MetricName: 4XXError
+      Namespace: AWS/ApiGateway
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 20
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref DeploymentNotificationTopic
+      TreatMissingData: notBreaching
+
+  # API Gateway 5XX Error Alarm
+  ApiGateway5XXAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ApplicationName}-api-5xx-errors"
+      AlarmDescription: 'Monitor API Gateway 5XX errors during deployment'
+      MetricName: 5XXError
+      Namespace: AWS/ApiGateway
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref DeploymentNotificationTopic
+      TreatMissingData: notBreaching
+
+  # CodeDeploy Application
+  CodeDeployApplication:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: !Ref ApplicationName
+      ComputePlatform: Lambda
+
+  # CodeDeploy Deployment Group
+  CodeDeployDeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref CodeDeployApplication
+      DeploymentGroupName: !Sub "${ApplicationName}-deployment-group"
+      ServiceRoleArn: !GetAtt CodeDeployServiceRole.Arn
+      DeploymentConfigName: !Ref DeploymentConfigName
+      AutoRollbackConfiguration:
+        Enabled: true
+        Events:
+          - DEPLOYMENT_FAILURE
+          - DEPLOYMENT_STOP_ON_ALARM
+          - DEPLOYMENT_STOP_ON_INSTANCE_FAILURE
+      AlarmConfiguration:
+        Enabled: true
+        IgnorePollAlarmFailure: false
+        Alarms:
+          - Name: !Ref LambdaErrorRateAlarm
+          - Name: !Ref LambdaDurationAlarm
+          - Name: !Ref LambdaThrottleAlarm
+          - Name: !Ref ApiGateway4XXAlarm
+          - Name: !Ref ApiGateway5XXAlarm
+      TriggerConfigurations:
+        - TriggerEvents:
+            - DeploymentStart
+            - DeploymentSuccess
+            - DeploymentFailure
+            - DeploymentStop
+            - DeploymentRollback
+          TriggerName: !Sub "${ApplicationName}-deployment-trigger"
+          TriggerTargetArn: !Ref DeploymentNotificationTopic
+
+  # Enhanced SAM template for Lambda deployment with CodeDeploy
+  LambdaDeploymentTemplate:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "https://s3.amazonaws.com/${TemplatesBucket}/lambda-deployment-template.yaml"
+      Parameters:
+        FunctionName: !Ref LambdaFunctionName
+        CodeDeployApplicationName: !Ref CodeDeployApplication
+        CodeDeployDeploymentGroupName: !Ref CodeDeployDeploymentGroup
+
+  # S3 Bucket for CloudFormation templates
+  TemplatesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ApplicationName}-templates-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+Outputs:
+  CodeDeployApplicationName:
+    Description: 'CodeDeploy application name'
+    Value: !Ref CodeDeployApplication
+    Export:
+      Name: !Sub "${AWS::StackName}-ApplicationName"
+
+  CodeDeployDeploymentGroupName:
+    Description: 'CodeDeploy deployment group name'
+    Value: !Ref CodeDeployDeploymentGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-DeploymentGroupName"
+
+  CodeDeployServiceRoleArn:
+    Description: 'CodeDeploy service role ARN'
+    Value: !GetAtt CodeDeployServiceRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ServiceRoleArn"
+
+  DeploymentNotificationTopicArn:
+    Description: 'SNS topic for deployment notifications'
+    Value: !Ref DeploymentNotificationTopic
+    Export:
+      Name: !Sub "${AWS::StackName}-NotificationTopicArn"
+
+  LambdaErrorRateAlarmName:
+    Description: 'Lambda error rate alarm name'
+    Value: !Ref LambdaErrorRateAlarm
+    Export:
+      Name: !Sub "${AWS::StackName}-ErrorRateAlarm"
+
+  LambdaDurationAlarmName:
+    Description: 'Lambda duration alarm name'
+    Value: !Ref LambdaDurationAlarm
+    Export:
+      Name: !Sub "${AWS::StackName}-DurationAlarm"
+
+  TemplatesBucketName:
+    Description: 'S3 bucket for CloudFormation templates'
+    Value: !Ref TemplatesBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-TemplatesBucket"
+
+  DeploymentConfigName:
+    Description: 'CodeDeploy deployment configuration'
+    Value: !Ref DeploymentConfigName
+    Export:
+      Name: !Sub "${AWS::StackName}-DeploymentConfig"

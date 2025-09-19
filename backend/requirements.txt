@@ -1,0 +1,17 @@
+# Runtime dependencies (Lambda)
+boto3>=1.26.0,<2.0.0
+python-dateutil>=2.8.2,<3.0.0
+
+# Optional (thumbnailer). Remove if not needed.
+# Pillow often needs native libs; use container or Lambda Layer in CI/CD.
+Pillow>=10.0.0,<11
+
+# Testing / local dev
+pytest>=7.3.0,<9
+moto[server]>=4.2.0,<5
+pytest-mock>=3.12.0
+
+# Packaging helpers (CodeBuild may need these)
+setuptools>=60.0.0
+wheel>=0.40.0
+twine>=4.0.0

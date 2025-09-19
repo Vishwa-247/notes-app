@@ -1,0 +1,385 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Notes Maker Backend - Group2 Enhanced with CI/CD
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues:
+    - dev
+    - staging
+    - prod
+    Description: Deployment stage
+  CodeArtifactDomain:
+    Type: String
+    Default: notes-app-domain
+    Description: CodeArtifact domain name
+  CodeArtifactRepository:
+    Type: String
+    Default: notes-app-pypi
+    Description: CodeArtifact repository name
+Globals:
+  Function:
+    Timeout: 15
+    Runtime: python3.11
+    Handler: notes_handler.lambda_handler
+    MemorySize: 256
+    Environment:
+      Variables:
+        STAGE:
+          Ref: Stage
+        NOTES_TABLE:
+          Ref: NotesTable
+        ATTACHMENTS_BUCKET:
+          Ref: NotesBucket
+    Tracing: Active
+    Tags:
+      Stage:
+        Ref: Stage
+      Application: notes-app
+  Api:
+    Cors:
+      AllowMethods: '''OPTIONS,GET,POST,PATCH,DELETE'''
+      AllowHeaders: '''Content-Type,Authorization,X-Amz-Date,X-Api-Key,X-Amz-Security-Token'''
+      AllowOrigin: '''*'''
+    TracingEnabled: true
+Resources:
+  NotesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName:
+        Fn::Sub: notes-maker-${AWS::AccountId}-${AWS::Region}
+      VersioningConfiguration:
+        Status: Enabled
+  NotesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Notes
+      AttributeDefinitions:
+      - AttributeName: id
+        AttributeType: S
+      KeySchema:
+      - AttributeName: id
+        KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+  NotesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: ${Stage}-notes-handler
+      CodeUri: NotesFunction
+      Policies:
+      - S3CrudPolicy:
+          BucketName:
+            Ref: NotesBucket
+      - DynamoDBCrudPolicy:
+          TableName:
+            Ref: NotesTable
+      - Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Action:
+          - xray:PutTraceSegments
+          - xray:PutTelemetryRecords
+          Resource: '*'
+      Events:
+        NotesApi:
+          Type: Api
+          Properties:
+            Path: /api/notes
+            Method: ANY
+            RestApiId:
+              Ref: NotesApi
+        NotesApiProxy:
+          Type: Api
+          Properties:
+            Path: /api/notes/{proxy+}
+            Method: ANY
+            RestApiId:
+              Ref: NotesApi
+      AutoPublishAlias: live
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+        Hooks:
+          PreTraffic:
+            Ref: PreTrafficFunction
+          PostTraffic:
+            Ref: PostTrafficFunction
+        Alarms:
+        - Ref: Alarm5xx
+        - Ref: AlarmP95Latency
+        TriggerConfigurations:
+        - TriggerEvents:
+          - DeploymentStart
+          - DeploymentSuccess
+          - DeploymentFailure
+          - DeploymentStop
+          - DeploymentRollback
+          TriggerName: PipelineNotification
+          TriggerTargetArn:
+            Ref: PipelineNotificationTopic
+    Metadata:
+      SamResourceId: NotesFunction
+  NotesApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name:
+        Fn::Sub: ${Stage}-notes-api
+      StageName:
+        Ref: Stage
+      TracingEnabled: true
+      MethodSettings:
+      - ResourcePath: /*
+        HttpMethod: '*'
+        LoggingLevel: INFO
+        DataTraceEnabled: true
+        MetricsEnabled: true
+      AccessLogSetting:
+        DestinationArn:
+          Fn::GetAtt:
+          - ApiLogGroup
+          - Arn
+        Format: "{\n  \"requestTime\": \"$context.requestTime\",\n  \"requestId\"\
+          : \"$context.requestId\",\n  \"httpMethod\": \"$context.httpMethod\",\n\
+          \  \"path\": \"$context.path\",\n  \"resourcePath\": \"$context.resourcePath\"\
+          ,\n  \"status\": $context.status,\n  \"responseLatency\": $context.responseLatency,\n\
+          \  \"xrayTraceId\": \"$context.xrayTraceId\",\n  \"integrationRequestId\"\
+          : \"$context.integration.requestId\",\n  \"functionResponseStatus\": \"\
+          $context.integration.status\",\n  \"integrationLatency\": \"$context.integration.latency\"\
+          ,\n  \"integrationServiceStatus\": \"$context.integration.integrationStatus\"\
+          ,\n  \"ip\": \"$context.identity.sourceIp\",\n  \"userAgent\": \"$context.identity.userAgent\"\
+          \n}\n"
+      DefinitionBody:
+        openapi: 3.0.1
+        info:
+          title: Notes API
+          version: '1.0'
+        paths:
+          /api/notes:
+            x-amazon-apigateway-any-method:
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri:
+                  Fn::Sub: arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${NotesFunction.Arn}/invocations
+                passthroughBehavior: when_no_match
+          /api/notes/{proxy+}:
+            x-amazon-apigateway-any-method:
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri:
+                  Fn::Sub: arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${NotesFunction.Arn}/invocations
+                passthroughBehavior: when_no_match
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName:
+        Fn::Sub: /aws/apigateway/${Stage}-notes-api
+      RetentionInDays: 14
+  PreTrafficFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: ${Stage}-notes-pretraffic-hook
+      CodeUri: PreTrafficFunction
+      Handler: pretraffic.handler
+      Runtime: python3.11
+      Timeout: 60
+      Policies:
+      - Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Action:
+          - codedeploy:PutLifecycleEventHookExecutionStatus
+          Resource: '*'
+        - Effect: Allow
+          Action:
+          - lambda:InvokeFunction
+          Resource:
+            Fn::GetAtt:
+            - NotesFunction
+            - Arn
+    Metadata:
+      SamResourceId: PreTrafficFunction
+  PostTrafficFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: ${Stage}-notes-posttraffic-hook
+      CodeUri: PostTrafficFunction
+      Handler: posttraffic.handler
+      Runtime: python3.11
+      Timeout: 60
+      Policies:
+      - Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Action:
+          - codedeploy:PutLifecycleEventHookExecutionStatus
+          Resource: '*'
+        - Effect: Allow
+          Action:
+          - lambda:InvokeFunction
+          Resource:
+            Fn::GetAtt:
+            - NotesFunction
+            - Arn
+    Metadata:
+      SamResourceId: PostTrafficFunction
+  Alarm5xx:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: ${AWS::StackName}-5xx-errors
+      AlarmDescription: 5XX errors for Notes API
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+      - Name: ApiName
+        Value:
+          Fn::Sub: ${Stage}-notes-api
+      - Name: Stage
+        Value:
+          Ref: Stage
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+      - Ref: PipelineNotificationTopic
+  AlarmP95Latency:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: ${AWS::StackName}-p95-latency
+      AlarmDescription: P95 latency for Notes API
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+      - Name: ApiName
+        Value:
+          Fn::Sub: ${Stage}-notes-api
+      - Name: Stage
+        Value:
+          Ref: Stage
+      ExtendedStatistic: p95
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 2000
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+      - Ref: PipelineNotificationTopic
+  AlarmLambdaErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: ${AWS::StackName}-lambda-errors
+      AlarmDescription: Lambda error rate for Notes function
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+      - Name: FunctionName
+        Value:
+          Ref: NotesFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+      - Ref: PipelineNotificationTopic
+  AlarmLambdaDuration:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: ${AWS::StackName}-lambda-duration
+      AlarmDescription: Lambda duration for Notes function
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+      - Name: FunctionName
+        Value:
+          Ref: NotesFunction
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 10000
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+      - Ref: PipelineNotificationTopic
+  PipelineNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName:
+        Fn::Sub: ${Stage}-notes-pipeline-notifications
+      DisplayName: Notes App Pipeline Notifications
+  ApplicationDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName:
+        Fn::Sub: ${Stage}-notes-app-dashboard
+      DashboardBody:
+        Fn::Sub: "{\n  \"widgets\": [\n    {\n      \"type\": \"metric\",\n      \"\
+          x\": 0,\n      \"y\": 0,\n      \"width\": 12,\n      \"height\": 6,\n \
+          \     \"properties\": {\n        \"metrics\": [\n          [ \"AWS/ApiGateway\"\
+          , \"Count\", \"ApiName\", \"${Stage}-notes-api\", \"Stage\", \"${Stage}\"\
+          \ ],\n          [ \".\", \"Latency\", \".\", \".\", \".\", \".\" ],\n  \
+          \        [ \".\", \"4XXError\", \".\", \".\", \".\", \".\" ],\n        \
+          \  [ \".\", \"5XXError\", \".\", \".\", \".\", \".\" ]\n        ],\n   \
+          \     \"view\": \"timeSeries\",\n        \"stacked\": false,\n        \"\
+          region\": \"${AWS::Region}\",\n        \"title\": \"API Gateway Metrics\"\
+          ,\n        \"period\": 300\n      }\n    },\n    {\n      \"type\": \"metric\"\
+          ,\n      \"x\": 0,\n      \"y\": 6,\n      \"width\": 12,\n      \"height\"\
+          : 6,\n      \"properties\": {\n        \"metrics\": [\n          [ \"AWS/Lambda\"\
+          , \"Duration\", \"FunctionName\", \"${NotesFunction}\" ],\n          [ \"\
+          .\", \"Errors\", \".\", \".\" ],\n          [ \".\", \"Invocations\", \"\
+          .\", \".\" ],\n          [ \".\", \"Throttles\", \".\", \".\" ]\n      \
+          \  ],\n        \"view\": \"timeSeries\",\n        \"stacked\": false,\n\
+          \        \"region\": \"${AWS::Region}\",\n        \"title\": \"Lambda Metrics\"\
+          ,\n        \"period\": 300\n      }\n    }\n  ]\n}\n"
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value:
+      Fn::Sub: https://${NotesApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-ApiUrl
+  NotesTableName:
+    Description: DynamoDB table name
+    Value:
+      Ref: NotesTable
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-NotesTableName
+  NotesBucketName:
+    Description: S3 bucket name for attachments
+    Value:
+      Ref: NotesBucket
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-NotesBucketName
+  LambdaFunctionName:
+    Description: Lambda function name
+    Value:
+      Ref: NotesFunction
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-LambdaFunctionName
+  DashboardUrl:
+    Description: CloudWatch Dashboard URL
+    Value:
+      Fn::Sub: https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Stage}-notes-app-dashboard
+  PipelineNotificationTopicArn:
+    Description: SNS Topic ARN for pipeline notifications
+    Value:
+      Ref: PipelineNotificationTopic
+    Export:
+      Name:
+        Fn::Sub: ${AWS::StackName}-PipelineNotificationTopicArn

@@ -1,0 +1,452 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CI/CD Pipeline for Notes App - Group 2 Implementation'
+
+Parameters:
+  ApplicationName:
+    Type: String
+    Default: notes-app
+    Description: Name of the application
+  
+  RepositoryName:
+    Type: String
+    Default: notes-app-repo
+    Description: CodeCommit repository name
+  
+  CodeArtifactDomain:
+    Type: String
+    Default: notes-app-domain
+    Description: CodeArtifact domain name
+  
+  CodeArtifactRepository:
+    Type: String
+    Default: notes-app-pypi
+    Description: CodeArtifact repository name
+  
+  NotificationEmail:
+    Type: String
+    Description: Email for pipeline notifications
+    Default: admin@example.com
+
+Resources:
+  # CodeArtifact Domain
+  NotesCodeArtifactDomain:
+    Type: AWS::CodeArtifact::Domain
+    Properties:
+      DomainName: !Ref CodeArtifactDomain
+      PermissionsPolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: 
+                - !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+                - !GetAtt CodeBuildServiceRole.Arn
+                - !GetAtt CodePipelineServiceRole.Arn
+            Action:
+              - 'codeartifact:*'
+            Resource: '*'
+
+  # CodeArtifact Repository
+  NotesCodeArtifactRepository:
+    Type: AWS::CodeArtifact::Repository
+    Properties:
+      RepositoryName: !Ref CodeArtifactRepository
+      DomainName: !Ref CodeArtifactDomain
+      Description: 'Python packages for Notes App'
+      ExternalConnections:
+        - public:pypi
+    DependsOn: NotesCodeArtifactDomain
+
+  # CodeCommit Repository
+  CodeCommitRepository:
+    Type: AWS::CodeCommit::Repository
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      RepositoryDescription: 'Notes App Source Code Repository'
+      Triggers:
+        - Name: PipelineTrigger
+          Events:
+            - updateReference
+          Branches:
+            - main
+          DestinationArn: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:pipeline/${ApplicationName}-pipeline'
+
+  # S3 Bucket for Pipeline Artifacts
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ApplicationName}-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldArtifacts
+            Status: Enabled
+            ExpirationInDays: 30
+
+  # S3 Bucket for SAM Deployment Artifacts
+  SAMArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ApplicationName}-sam-artifacts-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # CodeBuild Project for Testing
+  TestCodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${ApplicationName}-test'
+      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: CODEARTIFACT_DOMAIN
+            Value: !Ref CodeArtifactDomain
+          - Name: CODEARTIFACT_REPOSITORY
+            Value: !Ref CodeArtifactRepository
+          - Name: AWS_DEFAULT_REGION
+            Value: !Ref AWS::Region
+          - Name: AWS_ACCOUNT_ID
+            Value: !Ref AWS::AccountId
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - echo "Logging in to CodeArtifact..."
+                - aws codeartifact login --tool pip --domain $CODEARTIFACT_DOMAIN --repository $CODEARTIFACT_REPOSITORY
+                - pip install --upgrade pip
+            build:
+              commands:
+                - echo "Running linting and tests..."
+                - cd backend
+                - pip install flake8 black pytest pytest-cov moto
+                - pip install -r requirements.txt --index-url https://$CODEARTIFACT_DOMAIN-$AWS_ACCOUNT_ID.d.codeartifact.$AWS_DEFAULT_REGION.amazonaws.com/pypi/$CODEARTIFACT_REPOSITORY/simple/
+                - echo "Running linting..."
+                - flake8 src_backend/ --max-line-length=120 --ignore=E203,W503
+                - echo "Running unit tests..."
+                - python -m pytest tests/unit/ -v --cov=src_backend --cov-report=xml
+          reports:
+            test-reports:
+              files:
+                - 'backend/coverage.xml'
+          artifacts:
+            files:
+              - '**/*'
+
+  # CodeBuild Project for Build and Package
+  BuildCodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${ApplicationName}-build'
+      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: SAM_ARTIFACTS_BUCKET
+            Value: !Ref SAMArtifactsBucket
+          - Name: CODEARTIFACT_DOMAIN
+            Value: !Ref CodeArtifactDomain
+          - Name: CODEARTIFACT_REPOSITORY
+            Value: !Ref CodeArtifactRepository
+          - Name: AWS_DEFAULT_REGION
+            Value: !Ref AWS::Region
+          - Name: AWS_ACCOUNT_ID
+            Value: !Ref AWS::AccountId
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              runtime-versions:
+                python: 3.11
+              commands:
+                - pip install --upgrade pip
+                - pip install aws-sam-cli
+            pre_build:
+              commands:
+                - echo "Logging in to CodeArtifact..."
+                - aws codeartifact login --tool pip --domain $CODEARTIFACT_DOMAIN --repository $CODEARTIFACT_REPOSITORY
+                - cd backend
+            build:
+              commands:
+                - echo "Building SAM application..."
+                - sam build --use-container
+                - echo "Packaging SAM application..."
+                - sam package --s3-bucket $SAM_ARTIFACTS_BUCKET --output-template-file packaged.yaml
+                - echo "Creating wheel packages..."
+                - pip wheel . --wheel-dir dist/
+                - echo "Publishing to CodeArtifact..."
+                - aws codeartifact publish-package --domain $CODEARTIFACT_DOMAIN --repository $CODEARTIFACT_REPOSITORY --format pypi --namespace notes-app --package notes-handler
+          artifacts:
+            files:
+              - 'backend/packaged.yaml'
+              - 'backend/dist/*'
+
+  # CodePipeline
+  CodePipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub '${ApplicationName}-pipeline'
+      RoleArn: !GetAtt CodePipelineServiceRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactsBucket
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: SourceAction
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeCommit
+                Version: '1'
+              Configuration:
+                RepositoryName: !GetAtt CodeCommitRepository.Name
+                BranchName: main
+              OutputArtifacts:
+                - Name: SourceOutput
+
+        - Name: Test
+          Actions:
+            - Name: TestAction
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref TestCodeBuildProject
+              InputArtifacts:
+                - Name: SourceOutput
+              OutputArtifacts:
+                - Name: TestOutput
+
+        - Name: Build
+          Actions:
+            - Name: BuildAction
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref BuildCodeBuildProject
+              InputArtifacts:
+                - Name: TestOutput
+              OutputArtifacts:
+                - Name: BuildOutput
+
+        - Name: Deploy
+          Actions:
+            - Name: CreateChangeSet
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: '1'
+              Configuration:
+                ActionMode: CHANGE_SET_REPLACE
+                StackName: !Sub '${ApplicationName}-stack'
+                ChangeSetName: !Sub '${ApplicationName}-changeset'
+                TemplatePath: BuildOutput::backend/packaged.yaml
+                Capabilities: CAPABILITY_IAM,CAPABILITY_AUTO_EXPAND
+                RoleArn: !GetAtt CloudFormationServiceRole.Arn
+                ParameterOverrides: |
+                  {
+                    "Stage": "prod"
+                  }
+              InputArtifacts:
+                - Name: BuildOutput
+              RunOrder: 1
+
+            - Name: ExecuteChangeSet
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: '1'
+              Configuration:
+                ActionMode: CHANGE_SET_EXECUTE
+                StackName: !Sub '${ApplicationName}-stack'
+                ChangeSetName: !Sub '${ApplicationName}-changeset'
+              RunOrder: 2
+
+  # SNS Topic for Notifications
+  PipelineNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ApplicationName}-pipeline-notifications'
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotificationEmail
+
+  # CloudWatch Event Rule for Pipeline State Changes
+  PipelineEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source:
+          - aws.codepipeline
+        detail-type:
+          - CodePipeline Pipeline Execution State Change
+        detail:
+          state:
+            - FAILED
+            - SUCCEEDED
+          pipeline:
+            - !Ref CodePipeline
+      Targets:
+        - Arn: !Ref PipelineNotificationTopic
+          Id: PipelineNotificationTarget
+
+  # IAM Roles
+  CodeBuildServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+      Policies:
+        - PolicyName: CodeBuildPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub '${ArtifactsBucket}/*'
+                  - !Ref ArtifactsBucket
+                  - !Sub '${SAMArtifactsBucket}/*'
+                  - !Ref SAMArtifactsBucket
+              - Effect: Allow
+                Action:
+                  - codeartifact:*
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - sts:GetServiceBearerToken
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    'sts:AWSServiceName': codeartifact.amazonaws.com
+
+  CodePipelineServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CodePipelinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub '${ArtifactsBucket}/*'
+                  - !Ref ArtifactsBucket
+              - Effect: Allow
+                Action:
+                  - codecommit:GetBranch
+                  - codecommit:GetCommit
+                  - codecommit:GetRepository
+                  - codecommit:ListBranches
+                  - codecommit:ListRepositories
+                Resource: !GetAtt CodeCommitRepository.Arn
+              - Effect: Allow
+                Action:
+                  - codebuild:BatchGetBuilds
+                  - codebuild:StartBuild
+                Resource:
+                  - !GetAtt TestCodeBuildProject.Arn
+                  - !GetAtt BuildCodeBuildProject.Arn
+              - Effect: Allow
+                Action:
+                  - cloudformation:*
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource: !GetAtt CloudFormationServiceRole.Arn
+
+  CloudFormationServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/PowerUserAccess
+
+Outputs:
+  CodeCommitRepositoryCloneUrl:
+    Description: Clone URL for the CodeCommit repository
+    Value: !GetAtt CodeCommitRepository.CloneUrlHttp
+  
+  CodeArtifactDomainName:
+    Description: CodeArtifact domain name
+    Value: !Ref CodeArtifactDomain
+  
+  CodeArtifactRepositoryName:
+    Description: CodeArtifact repository name
+    Value: !Ref CodeArtifactRepository
+  
+  PipelineName:
+    Description: Name of the CodePipeline
+    Value: !Ref CodePipeline
+  
+  ArtifactsBucketName:
+    Description: S3 bucket for pipeline artifacts
+    Value: !Ref ArtifactsBucket
+  
+  SAMArtifactsBucketName:
+    Description: S3 bucket for SAM deployment artifacts
+    Value: !Ref SAMArtifactsBucket

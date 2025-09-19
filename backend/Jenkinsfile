@@ -1,0 +1,36 @@
+pipeline {
+  agent any
+  environment {
+    AWS_REGION = 'us-east-1'
+    PIPELINE_NAME = 'grp2-notes-pipeline' // update after pipeline creation
+  }
+  stages {
+    stage('Checkout') { steps { checkout scm } }
+    stage('Unit Tests') {
+      steps {
+        sh '''
+          python3 -m venv .venv
+          . .venv/bin/activate
+          pip install -r backend/requirements.txt
+          pip install pytest moto
+          pytest -q backend/tests/unit || exit 1
+        '''
+      }
+    }
+  }
+  post {
+    success {
+      echo 'Jenkins tests passed - triggering CodePipeline'
+      withCredentials([usernamePassword(credentialsId: 'aws-creds', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh '''
+          export AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID
+          export AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
+          aws codepipeline start-pipeline-execution --name ${PIPELINE_NAME} --region ${AWS_REGION}
+        '''
+      }
+    }
+    failure {
+      echo 'Unit tests failed - pipeline will not start'
+    }
+  }
+}

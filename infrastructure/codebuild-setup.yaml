@@ -1,0 +1,330 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS CodeBuild project for Notes App CI/CD pipeline'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: 'notes-app-build'
+    Description: 'Name for the CodeBuild project'
+  
+  SourceRepositoryArn:
+    Type: String
+    Description: 'ARN of the CodeCommit repository'
+  
+  CodeArtifactDomainArn:
+    Type: String
+    Description: 'ARN of the CodeArtifact domain'
+
+  CodeArtifactRepositoryArn:
+    Type: String
+    Description: 'ARN of the CodeArtifact repository'
+
+Resources:
+  # CodeBuild Service Role
+  CodeBuildServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-service-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+      Policies:
+        - PolicyName: CodeBuildBasePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # CodeCommit permissions
+              - Effect: Allow
+                Action:
+                  - codecommit:GitPull
+                  - codecommit:GetBranch
+                  - codecommit:GetCommit
+                  - codecommit:GetRepository
+                  - codecommit:ListBranches
+                  - codecommit:ListRepositories
+                Resource: !Ref SourceRepositoryArn
+              
+              # S3 permissions for artifacts
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "${ArtifactsBucket}/*"
+                  - !Ref ArtifactsBucket
+              
+              # CloudWatch Logs
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*"
+              
+              # CodeArtifact permissions
+              - Effect: Allow
+                Action:
+                  - codeartifact:GetAuthorizationToken
+                  - codeartifact:GetRepositoryEndpoint
+                  - codeartifact:ReadFromRepository
+                  - codeartifact:PublishPackageVersion
+                  - codeartifact:PutPackageMetadata
+                Resource: 
+                  - !Ref CodeArtifactDomainArn
+                  - !Ref CodeArtifactRepositoryArn
+                  - !Sub "${CodeArtifactDomainArn}/*"
+              
+              # STS for CodeArtifact token
+              - Effect: Allow
+                Action:
+                  - sts:GetServiceBearerToken
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    sts:AWSServiceName: codeartifact.amazonaws.com
+              
+              # SAM/CloudFormation permissions for deployment
+              - Effect: Allow
+                Action:
+                  - cloudformation:CreateStack
+                  - cloudformation:UpdateStack
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:GetTemplate
+                  - cloudformation:ValidateTemplate
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:DeleteChangeSet
+                Resource: "*"
+              
+              # Lambda permissions
+              - Effect: Allow
+                Action:
+                  - lambda:CreateFunction
+                  - lambda:UpdateFunctionCode
+                  - lambda:UpdateFunctionConfiguration
+                  - lambda:GetFunction
+                  - lambda:ListFunctions
+                  - lambda:DeleteFunction
+                  - lambda:AddPermission
+                  - lambda:RemovePermission
+                  - lambda:InvokeFunction
+                  - lambda:TagResource
+                  - lambda:UntagResource
+                  - lambda:CreateAlias
+                  - lambda:UpdateAlias
+                  - lambda:GetAlias
+                  - lambda:DeleteAlias
+                  - lambda:PublishVersion
+                Resource: "*"
+              
+              # API Gateway permissions
+              - Effect: Allow
+                Action:
+                  - apigateway:*
+                Resource: "*"
+              
+              # DynamoDB permissions
+              - Effect: Allow
+                Action:
+                  - dynamodb:CreateTable
+                  - dynamodb:UpdateTable
+                  - dynamodb:DescribeTable
+                  - dynamodb:DeleteTable
+                  - dynamodb:TagResource
+                  - dynamodb:UntagResource
+                Resource: "*"
+              
+              # IAM permissions (limited)
+              - Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRole
+                  - iam:PassRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                Resource: "*"
+
+  # S3 Bucket for build artifacts
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-artifacts-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldArtifacts
+            Status: Enabled
+            ExpirationInDays: 30
+
+  # CodeBuild Project for backend
+  BackendBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${ProjectName}-backend"
+      Description: 'Build project for Notes App backend (Lambda)'
+      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
+      Artifacts:
+        Type: S3
+        Location: !Sub "${ArtifactsBucket}/backend-artifacts"
+        Name: backend-build
+        Packaging: ZIP
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:4.0
+        EnvironmentVariables:
+          - Name: AWS_DEFAULT_REGION
+            Value: !Ref AWS::Region
+          - Name: AWS_ACCOUNT_ID
+            Value: !Ref AWS::AccountId
+          - Name: CODEARTIFACT_DOMAIN
+            Value: !Select [1, !Split ["/", !Ref CodeArtifactDomainArn]]
+      Source:
+        Type: CODECOMMIT
+        Location: !Ref SourceRepositoryArn
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              runtime-versions:
+                python: 3.9
+              commands:
+                - echo Logging in to Amazon ECR...
+                - pip install --upgrade pip
+                - pip install pytest pytest-cov boto3 moto
+                - pip install aws-sam-cli
+            pre_build:
+              commands:
+                - echo Pre-build phase started on `date`
+                - cd backend
+                - echo Installing Python dependencies...
+                - pip install -r requirements.txt
+                - echo Running linting...
+                - python -m flake8 src_backend/ --count --select=E9,F63,F7,F82 --show-source --statistics
+            build:
+              commands:
+                - echo Build phase started on `date`
+                - echo Running unit tests...
+                - python -m pytest tests/ -v --cov=src_backend --cov-report=xml
+                - echo Building SAM application...
+                - sam build --template-file template-simple.yaml
+            post_build:
+              commands:
+                - echo Post-build phase completed on `date`
+                - echo Packaging SAM application...
+                - sam package --s3-bucket $ARTIFACTS_BUCKET --output-template-file packaged-template.yaml
+          artifacts:
+            files:
+              - backend/packaged-template.yaml
+              - backend/.aws-sam/**/*
+          reports:
+            pytest_reports:
+              files:
+                - backend/coverage.xml
+              file-format: COBERTURAXML
+
+  # CodeBuild Project for frontend
+  FrontendBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${ProjectName}-frontend"
+      Description: 'Build project for Notes App frontend (React)'
+      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
+      Artifacts:
+        Type: S3
+        Location: !Sub "${ArtifactsBucket}/frontend-artifacts"
+        Name: frontend-build
+        Packaging: ZIP
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:4.0
+        EnvironmentVariables:
+          - Name: AWS_DEFAULT_REGION
+            Value: !Ref AWS::Region
+          - Name: NODE_ENV
+            Value: production
+      Source:
+        Type: CODECOMMIT
+        Location: !Ref SourceRepositoryArn
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              runtime-versions:
+                nodejs: 18
+              commands:
+                - echo Installing Node.js dependencies...
+                - npm install -g npm@latest
+            pre_build:
+              commands:
+                - echo Pre-build phase started on `date`
+                - echo Installing dependencies...
+                - npm ci
+                - echo Running linting...
+                - npm run lint
+                - echo Running tests...
+                - npm run test -- --coverage --watchAll=false
+            build:
+              commands:
+                - echo Build phase started on `date`
+                - echo Building React application...
+                - npm run build
+            post_build:
+              commands:
+                - echo Post-build phase completed on `date`
+                - echo Build completed successfully
+          artifacts:
+            files:
+              - dist/**/*
+            base-directory: '.'
+          reports:
+            jest_reports:
+              files:
+                - coverage/clover.xml
+              file-format: CLOVERXML
+
+Outputs:
+  BackendBuildProjectName:
+    Description: 'Backend CodeBuild project name'
+    Value: !Ref BackendBuildProject
+    Export:
+      Name: !Sub "${AWS::StackName}-BackendBuildProject"
+
+  FrontendBuildProjectName:
+    Description: 'Frontend CodeBuild project name'
+    Value: !Ref FrontendBuildProject
+    Export:
+      Name: !Sub "${AWS::StackName}-FrontendBuildProject"
+
+  CodeBuildServiceRoleArn:
+    Description: 'CodeBuild service role ARN'
+    Value: !GetAtt CodeBuildServiceRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ServiceRoleArn"
+
+  ArtifactsBucketName:
+    Description: 'S3 bucket for build artifacts'
+    Value: !Ref ArtifactsBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-ArtifactsBucket"
